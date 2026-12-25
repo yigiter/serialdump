@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.ByteDump" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">#1D4ED8</item>
+        <item name="android:windowBackground">#F6F7F8</item>
+        <item name="android:statusBarColor">#F6F7F8</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

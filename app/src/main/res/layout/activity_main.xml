@@ -74,7 +74,74 @@
         android:id="@+id/baudSpinner"
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:layout_marginBottom="12dp" />
+        android:layout_marginBottom="10dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginEnd="6dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Data bits"
+                android:textColor="#525B68"
+                android:textSize="11sp" />
+
+            <Spinner
+                android:id="@+id/dataBitsSpinner"
+                android:layout_width="match_parent"
+                android:layout_height="44dp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1.2"
+            android:layout_marginHorizontal="3dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Parity"
+                android:textColor="#525B68"
+                android:textSize="11sp" />
+
+            <Spinner
+                android:id="@+id/paritySpinner"
+                android:layout_width="match_parent"
+                android:layout_height="44dp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Stop bits"
+                android:textColor="#525B68"
+                android:textSize="11sp" />
+
+            <Spinner
+                android:id="@+id/stopBitsSpinner"
+                android:layout_width="match_parent"
+                android:layout_height="44dp" />
+        </LinearLayout>
+    </LinearLayout>
 
     <Button
         android:id="@+id/pickFileButton"

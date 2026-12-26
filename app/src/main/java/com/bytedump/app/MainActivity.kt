@@ -19,6 +19,7 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
@@ -32,16 +33,47 @@ class MainActivity : AppCompatActivity() {
     private lateinit var exactBytesText: TextView
     private lateinit var filePathText: TextView
     private lateinit var baudSpinner: Spinner
+    private lateinit var dataBitsSpinner: Spinner
+    private lateinit var paritySpinner: Spinner
+    private lateinit var stopBitsSpinner: Spinner
     private lateinit var pickFileButton: Button
     private lateinit var actionButton: Button
 
+    private data class SerialParams(
+        val baudRate: Int,
+        val dataBits: Int,
+        val stopBits: Int,
+        val parity: Int
+    )
+
     private var selectedUri: Uri? = null
-    private var pendingStartBaud: Int? = null
+    private var pendingParams: SerialParams? = null
     private val numberFmt = NumberFormat.getIntegerInstance(Locale.US)
 
     private val baudRates = listOf(
         9600, 19200, 38400, 57600, 115200, 230400,
         460800, 921600, 1000000, 1500000, 2000000, 3000000
+    )
+
+    private val dataBitOptions = listOf(
+        "8" to UsbSerialPort.DATABITS_8,
+        "7" to UsbSerialPort.DATABITS_7,
+        "6" to UsbSerialPort.DATABITS_6,
+        "5" to UsbSerialPort.DATABITS_5
+    )
+
+    private val parityOptions = listOf(
+        "None" to UsbSerialPort.PARITY_NONE,
+        "Even" to UsbSerialPort.PARITY_EVEN,
+        "Odd" to UsbSerialPort.PARITY_ODD,
+        "Mark" to UsbSerialPort.PARITY_MARK,
+        "Space" to UsbSerialPort.PARITY_SPACE
+    )
+
+    private val stopBitOptions = listOf(
+        "1" to UsbSerialPort.STOPBITS_1,
+        "1.5" to UsbSerialPort.STOPBITS_1_5,
+        "2" to UsbSerialPort.STOPBITS_2
     )
 
     private val createDocumentLauncher = registerForActivityResult(
@@ -56,11 +88,11 @@ class MainActivity : AppCompatActivity() {
     private val legacyStoragePermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val baud = pendingStartBaud ?: return@registerForActivityResult
+        val params = pendingParams ?: return@registerForActivityResult
         if (granted) {
-            requestUsbAndStart(baud)
+            requestUsbAndStart(params)
         } else {
-            pendingStartBaud = null
+            pendingParams = null
             stateText.text = "Storage permission required on Android 8–9"
         }
     }
@@ -69,10 +101,10 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != ACTION_USB_PERMISSION) return
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            val baud = pendingStartBaud ?: return
-            pendingStartBaud = null
+            val params = pendingParams ?: return
+            pendingParams = null
             if (granted) {
-                launchCaptureService(baud)
+                launchCaptureService(params)
             } else {
                 stateText.text = "USB permission denied"
             }
@@ -88,16 +120,39 @@ class MainActivity : AppCompatActivity() {
         exactBytesText = findViewById(R.id.exactBytesText)
         filePathText = findViewById(R.id.filePathText)
         baudSpinner = findViewById(R.id.baudSpinner)
+        dataBitsSpinner = findViewById(R.id.dataBitsSpinner)
+        paritySpinner = findViewById(R.id.paritySpinner)
+        stopBitsSpinner = findViewById(R.id.stopBitsSpinner)
         pickFileButton = findViewById(R.id.pickFileButton)
         actionButton = findViewById(R.id.actionButton)
 
-        val adapter = ArrayAdapter(
+        baudSpinner.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
             baudRates.map { "$it bps" }
         )
-        baudSpinner.adapter = adapter
         baudSpinner.setSelection(baudRates.indexOf(115200))
+
+        dataBitsSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            dataBitOptions.map { it.first }
+        )
+        dataBitsSpinner.setSelection(0) // Default: 8 data bits
+
+        paritySpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            parityOptions.map { it.first }
+        )
+        paritySpinner.setSelection(0) // Default: None
+
+        stopBitsSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            stopBitOptions.map { it.first }
+        )
+        stopBitsSpinner.setSelection(0) // Default: 1 stop bit
 
         pickFileButton.setOnClickListener {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -108,7 +163,7 @@ class MainActivity : AppCompatActivity() {
             if (CaptureService.latestSnapshot.state == CaptureService.CaptureState.RECORDING) {
                 startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
             } else {
-                requestUsbAndStart(baudRates[baudSpinner.selectedItemPosition])
+                requestUsbAndStart(readSelectedParams())
             }
         }
 
@@ -140,14 +195,31 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun requestUsbAndStart(baudRate: Int) {
+    private fun readSelectedParams(): SerialParams {
+        return SerialParams(
+            baudRate = baudRates[baudSpinner.selectedItemPosition],
+            dataBits = dataBitOptions[dataBitsSpinner.selectedItemPosition].second,
+            stopBits = stopBitOptions[stopBitsSpinner.selectedItemPosition].second,
+            parity = parityOptions[paritySpinner.selectedItemPosition].second
+        )
+    }
+
+    private fun setControlsEnabled(enabled: Boolean) {
+        baudSpinner.isEnabled = enabled
+        dataBitsSpinner.isEnabled = enabled
+        paritySpinner.isEnabled = enabled
+        stopBitsSpinner.isEnabled = enabled
+        pickFileButton.isEnabled = enabled
+    }
+
+    private fun requestUsbAndStart(params: SerialParams) {
         if (selectedUri == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             val hasPerm = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasPerm) {
-                pendingStartBaud = baudRate
+                pendingParams = params
                 legacyStoragePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 return
             }
@@ -161,9 +233,9 @@ class MainActivity : AppCompatActivity() {
         }
         val device: UsbDevice = drivers[0].device
         if (usbManager.hasPermission(device)) {
-            launchCaptureService(baudRate)
+            launchCaptureService(params)
         } else {
-            pendingStartBaud = baudRate
+            pendingParams = params
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_MUTABLE
             } else {
@@ -179,10 +251,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun launchCaptureService(baudRate: Int) {
+    private fun launchCaptureService(params: SerialParams) {
         val intent = Intent(this, CaptureService::class.java).apply {
             action = CaptureService.ACTION_START
-            putExtra(CaptureService.EXTRA_BAUD_RATE, baudRate)
+            putExtra(CaptureService.EXTRA_BAUD_RATE, params.baudRate)
+            putExtra(CaptureService.EXTRA_DATA_BITS, params.dataBits)
+            putExtra(CaptureService.EXTRA_STOP_BITS, params.stopBits)
+            putExtra(CaptureService.EXTRA_PARITY, params.parity)
             putExtra(CaptureService.EXTRA_REPORT_INTERVAL_MS, 500L)
             selectedUri?.let { putExtra(CaptureService.EXTRA_OUTPUT_URI, it.toString()) }
         }
@@ -205,26 +280,22 @@ class MainActivity : AppCompatActivity() {
             CaptureService.CaptureState.IDLE -> {
                 stateText.text = "Idle"
                 actionButton.text = "Start Capture"
-                baudSpinner.isEnabled = true
-                pickFileButton.isEnabled = true
+                setControlsEnabled(true)
             }
             CaptureService.CaptureState.RECORDING -> {
                 stateText.text = "Recording"
                 actionButton.text = "Stop & Flush File"
-                baudSpinner.isEnabled = false
-                pickFileButton.isEnabled = false
+                setControlsEnabled(false)
             }
             CaptureService.CaptureState.SAVED -> {
                 stateText.text = "Saved"
                 actionButton.text = "Start Capture"
-                baudSpinner.isEnabled = true
-                pickFileButton.isEnabled = true
+                setControlsEnabled(true)
             }
             CaptureService.CaptureState.ERROR -> {
                 stateText.text = snap.error ?: "Error"
                 actionButton.text = "Start Capture"
-                baudSpinner.isEnabled = true
-                pickFileButton.isEnabled = true
+                setControlsEnabled(true)
             }
         }
     }

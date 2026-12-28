@@ -196,11 +196,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readSelectedParams(): SerialParams {
+        val baudIdx = baudSpinner.selectedItemPosition.coerceIn(0, baudRates.lastIndex)
+        val dataIdx = dataBitsSpinner.selectedItemPosition.coerceIn(0, dataBitOptions.lastIndex)
+        val stopIdx = stopBitsSpinner.selectedItemPosition.coerceIn(0, stopBitOptions.lastIndex)
+        val parityIdx = paritySpinner.selectedItemPosition.coerceIn(0, parityOptions.lastIndex)
         return SerialParams(
-            baudRate = baudRates[baudSpinner.selectedItemPosition],
-            dataBits = dataBitOptions[dataBitsSpinner.selectedItemPosition].second,
-            stopBits = stopBitOptions[stopBitsSpinner.selectedItemPosition].second,
-            parity = parityOptions[paritySpinner.selectedItemPosition].second
+            baudRate = baudRates[baudIdx],
+            dataBits = dataBitOptions[dataIdx].second,
+            stopBits = stopBitOptions[stopIdx].second,
+            parity = parityOptions[parityIdx].second
         )
     }
 
@@ -237,17 +241,26 @@ class MainActivity : AppCompatActivity() {
         } else {
             pendingParams = params
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_MUTABLE
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             } else {
-                0
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            // Explicit package is required on Android 14+ (API 34+) when using FLAG_MUTABLE
+            val explicitPermIntent = Intent(ACTION_USB_PERMISSION).apply {
+                setPackage(packageName)
             }
             val permIntent = PendingIntent.getBroadcast(
                 this,
                 0,
-                Intent(ACTION_USB_PERMISSION),
+                explicitPermIntent,
                 flags
             )
-            usbManager.requestPermission(device, permIntent)
+            try {
+                usbManager.requestPermission(device, permIntent)
+            } catch (e: Exception) {
+                pendingParams = null
+                stateText.text = e.message ?: "Failed to request USB permission"
+            }
         }
     }
 
@@ -261,10 +274,14 @@ class MainActivity : AppCompatActivity() {
             putExtra(CaptureService.EXTRA_REPORT_INTERVAL_MS, 500L)
             selectedUri?.let { putExtra(CaptureService.EXTRA_OUTPUT_URI, it.toString()) }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            stateText.text = e.message ?: "Failed to start capture service"
         }
     }
 

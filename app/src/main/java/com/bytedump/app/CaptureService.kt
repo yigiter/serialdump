@@ -54,7 +54,8 @@ class CaptureService : Service() {
 
     private val running = AtomicBoolean(false)
     private val bytesWritten = AtomicLong(0L)
-    private val ringBuffer = ByteRingBuffer(ByteRingBuffer.DEFAULT_CAPACITY_BYTES)
+    @Volatile
+    private var ringBuffer: ByteRingBuffer? = null
 
     @Volatile
     private var activePort: UsbSerialPort? = null
@@ -76,9 +77,10 @@ class CaptureService : Service() {
     private val statusReporter = object : Runnable {
         override fun run() {
             if (!running.get()) return
+            val rb = ringBuffer
             val written = bytesWritten.get()
-            val dropped = ringBuffer.droppedBytes()
-            val buffered = ringBuffer.usedBytes()
+            val dropped = rb?.droppedBytes() ?: 0L
+            val buffered = rb?.usedBytes() ?: 0
 
             updateNotification(written, dropped)
             emitSnapshot(
@@ -125,11 +127,17 @@ class CaptureService : Service() {
                 val targetUriString = intent.getStringExtra(EXTRA_OUTPUT_URI)
                 val targetUri = targetUriString?.let { Uri.parse(it) }
 
-                startForegroundWithCompat("Opening USB serial port...")
+                if (!startForegroundWithCompat("Opening USB serial port...")) {
+                    failAndStop("Android blocked foreground USB service. Ensure the USB device is connected and permitted.")
+                    return START_NOT_STICKY
+                }
                 startCapture(baudRate, dataBits, stopBits, parity, targetUri)
             }
             ACTION_STOP -> {
                 stopCaptureAndFinish(null)
+            }
+            else -> {
+                stopSelf()
             }
         }
         return START_NOT_STICKY
@@ -150,6 +158,10 @@ class CaptureService : Service() {
         }
 
         val driver = drivers[0]
+        if (driver.ports.isEmpty()) {
+            failAndStop("USB serial adapter exposes no serial ports.")
+            return
+        }
         val device: UsbDevice = driver.device
         if (!usbManager.hasPermission(device)) {
             failAndStop("USB permission not granted.")
@@ -167,11 +179,17 @@ class CaptureService : Service() {
         try {
             port.open(connection)
             port.setParameters(baudRate, dataBits, stopBits, parity)
-            port.dtr = true
-            port.rts = true
+            try {
+                port.dtr = true
+            } catch (_: Exception) {
+            }
+            try {
+                port.rts = true
+            } catch (_: Exception) {
+            }
 
             if (targetUri != null) {
-                val pfd = contentResolver.openFileDescriptor(targetUri, "wt")
+                val pfd = openWritableDescriptor(targetUri)
                     ?: throw IOException("Unable to open destination file descriptor.")
                 activePfd = pfd
                 activeMediaStoreUri = null
@@ -194,9 +212,12 @@ class CaptureService : Service() {
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                         values
                     ) ?: throw IOException("Unable to create file in Downloads/ByteDump/.")
-                    val pfd = contentResolver.openFileDescriptor(mediaUri, "wt")
+                    val pfd = openWritableDescriptor(mediaUri)
                         ?: run {
-                            contentResolver.delete(mediaUri, null, null)
+                            try {
+                                contentResolver.delete(mediaUri, null, null)
+                            } catch (_: Exception) {
+                            }
                             throw IOException("Unable to open MediaStore file descriptor.")
                         }
                     activeMediaStoreUri = mediaUri
@@ -236,18 +257,45 @@ class CaptureService : Service() {
             return
         }
 
+        val rb = allocateRingBuffer()
+        if (rb == null) {
+            try {
+                fos.close()
+            } catch (_: IOException) {
+            }
+            try {
+                activePfd?.close()
+            } catch (_: IOException) {
+            }
+            activePfd = null
+            activeMediaStoreUri?.let {
+                try {
+                    contentResolver.delete(it, null, null)
+                } catch (_: Exception) {
+                }
+                activeMediaStoreUri = null
+            }
+            safeClosePort(port)
+            failAndStop("Out of memory allocating capture ring buffer.")
+            return
+        }
+
+        ringBuffer = rb
         activePort = port
-        ringBuffer.reset()
+        rb.reset()
         bytesWritten.set(0L)
         running.set(true)
         acquireWakeLock()
 
         // 1. Dedicated Disk Writer Thread: drains ring buffer directly into FileOutputStream.
         val writerThread = Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
             try {
-                while (running.get() || ringBuffer.usedBytes() > 0) {
-                    val flushed = ringBuffer.drainTo(fos)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
+            } catch (_: Throwable) {
+            }
+            try {
+                while (running.get() || rb.usedBytes() > 0) {
+                    val flushed = rb.drainTo(fos)
                     if (flushed > 0) {
                         bytesWritten.addAndGet(flushed.toLong())
                     } else if (running.get()) {
@@ -266,8 +314,8 @@ class CaptureService : Service() {
                     emitSnapshot(
                         state = CaptureState.ERROR,
                         bytesWritten = bytesWritten.get(),
-                        droppedBytes = ringBuffer.droppedBytes(),
-                        bufferedBytes = ringBuffer.usedBytes(),
+                        droppedBytes = rb.droppedBytes(),
+                        bufferedBytes = rb.usedBytes(),
                         fileLabel = outputFileLabel,
                         error = e.message ?: "Disk write failure"
                     )
@@ -293,14 +341,17 @@ class CaptureService : Service() {
         // 2. High-Priority USB Reader Thread: tight loop with single pre-allocated scratch buffer.
         val readerThread = Thread({
             // URGENT_AUDIO gives deterministic scheduling priority without requiring root.
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Throwable) {
+            }
             val scratch = ByteArray(READ_SCRATCH_BYTES)
 
             try {
                 while (running.get()) {
                     val count = port.read(scratch, READ_TIMEOUT_MS)
                     if (count > 0) {
-                        ringBuffer.write(scratch, 0, count)
+                        rb.write(scratch, 0, count)
                         LockSupport.unpark(writerThread)
                     }
                 }
@@ -309,8 +360,8 @@ class CaptureService : Service() {
                     emitSnapshot(
                         state = CaptureState.ERROR,
                         bytesWritten = bytesWritten.get(),
-                        droppedBytes = ringBuffer.droppedBytes(),
-                        bufferedBytes = ringBuffer.usedBytes(),
+                        droppedBytes = rb.droppedBytes(),
+                        bufferedBytes = rb.usedBytes(),
                         fileLabel = outputFileLabel,
                         error = e.message ?: "USB read error"
                     )
@@ -331,11 +382,12 @@ class CaptureService : Service() {
                     emitSnapshot(
                         state = CaptureState.SAVED,
                         bytesWritten = bytesWritten.get(),
-                        droppedBytes = ringBuffer.droppedBytes(),
+                        droppedBytes = rb.droppedBytes(),
                         bufferedBytes = 0,
                         fileLabel = outputFileLabel,
                         error = null
                     )
+                    ringBuffer = null
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -358,13 +410,43 @@ class CaptureService : Service() {
         )
     }
 
+    private fun allocateRingBuffer(): ByteRingBuffer? {
+        val candidates = intArrayOf(
+            ByteRingBuffer.DEFAULT_CAPACITY_BYTES, // 16 MiB
+            8 * 1024 * 1024,                       // 8 MiB
+            4 * 1024 * 1024,                       // 4 MiB
+            1 * 1024 * 1024                        // 1 MiB
+        )
+        for (size in candidates) {
+            try {
+                return ByteRingBuffer(size)
+            } catch (_: OutOfMemoryError) {
+                // Retry with a smaller flat buffer on memory-constrained devices
+            }
+        }
+        return null
+    }
+
+    private fun openWritableDescriptor(uri: Uri): ParcelFileDescriptor? {
+        return try {
+            contentResolver.openFileDescriptor(uri, "wt")
+                ?: contentResolver.openFileDescriptor(uri, "w")
+        } catch (_: Exception) {
+            try {
+                contentResolver.openFileDescriptor(uri, "w")
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
     private fun stopCaptureAndFinish(reason: String?) {
         if (!running.getAndSet(false)) {
             if (reason != null) {
                 emitSnapshot(
                     state = CaptureState.IDLE,
                     bytesWritten = bytesWritten.get(),
-                    droppedBytes = ringBuffer.droppedBytes(),
+                    droppedBytes = ringBuffer?.droppedBytes() ?: 0L,
                     bufferedBytes = 0,
                     fileLabel = outputFileLabel,
                     error = reason
@@ -386,7 +468,10 @@ class CaptureService : Service() {
             fileLabel = outputFileLabel,
             error = message
         )
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         stopSelf()
     }
 
@@ -413,23 +498,33 @@ class CaptureService : Service() {
         wakeLock = null
     }
 
-    private fun startForegroundWithCompat(text: String) {
+    private fun startForegroundWithCompat(text: String): Boolean {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
         }
     }
 
     private fun updateNotification(bytes: Long, dropped: Long) {
-        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val suffix = if (dropped > 0) " · Dropped: ${formatSize(dropped)}" else ""
-        mgr.notify(NOTIFICATION_ID, buildNotification("Captured: ${formatSize(bytes)}${suffix}"))
+        try {
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val suffix = if (dropped > 0) " · Dropped: ${formatSize(dropped)}" else ""
+            mgr.notify(NOTIFICATION_ID, buildNotification("Captured: ${formatSize(bytes)}${suffix}"))
+        } catch (_: SecurityException) {
+        }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -481,7 +576,7 @@ class CaptureService : Service() {
             bytesWritten = bytesWritten,
             droppedBytes = droppedBytes,
             bufferedBytes = bufferedBytes,
-            bufferCapacityBytes = ringBuffer.capacity,
+            bufferCapacityBytes = ringBuffer?.capacity ?: ByteRingBuffer.DEFAULT_CAPACITY_BYTES,
             fileLabel = fileLabel,
             error = error
         )

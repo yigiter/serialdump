@@ -78,14 +78,14 @@ class CaptureService : Service() {
         override fun run() {
             if (!running.get()) return
             val rb = ringBuffer
-            val written = bytesWritten.get()
             val dropped = rb?.droppedBytes() ?: 0L
             val buffered = rb?.usedBytes() ?: 0
+            val capturedTotal = bytesWritten.get() + buffered
 
-            updateNotification(written, dropped)
+            updateNotification(capturedTotal, dropped)
             emitSnapshot(
                 state = CaptureState.RECORDING,
-                bytesWritten = written,
+                bytesWritten = capturedTotal,
                 droppedBytes = dropped,
                 bufferedBytes = buffered,
                 fileLabel = outputFileLabel,
@@ -174,22 +174,18 @@ class CaptureService : Service() {
             return
         }
 
-        val port = driver.ports[0]
+        // 1. Pre-allocate ring buffer and open destination file BEFORE opening USB port
+        //    so zero bytes are lost in the adapter's ~512-byte FIFO when DTR/RTS go high.
+        val rb = allocateRingBuffer()
+        if (rb == null) {
+            failAndStop("Out of memory allocating capture ring buffer.")
+            return
+        }
+
         val fos: FileOutputStream
         try {
-            port.open(connection)
-            port.setParameters(baudRate, dataBits, stopBits, parity)
-            try {
-                port.dtr = true
-            } catch (_: Exception) {
-            }
-            try {
-                port.rts = true
-            } catch (_: Exception) {
-            }
-
             if (targetUri != null) {
-                val pfd = openWritableDescriptor(targetUri)
+                val pfd = openWritableDescriptor(targetUri, "wt")
                     ?: throw IOException("Unable to open destination file descriptor.")
                 activePfd = pfd
                 activeMediaStoreUri = null
@@ -212,7 +208,7 @@ class CaptureService : Service() {
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                         values
                     ) ?: throw IOException("Unable to create file in Downloads/ByteDump/.")
-                    val pfd = openWritableDescriptor(mediaUri)
+                    val pfd = openWritableDescriptor(mediaUri, "w")
                         ?: run {
                             try {
                                 contentResolver.delete(mediaUri, null, null)
@@ -240,43 +236,31 @@ class CaptureService : Service() {
                 }
             }
         } catch (e: Exception) {
-            activeMediaStoreUri?.let {
-                try {
-                    contentResolver.delete(it, null, null)
-                } catch (_: Exception) {
-                }
-                activeMediaStoreUri = null
-            }
-            try {
-                activePfd?.close()
-            } catch (_: IOException) {
-            }
-            activePfd = null
-            safeClosePort(port)
-            failAndStop(e.message ?: "Failed to initialize serial capture.")
+            cleanupFailedFileOpen()
+            failAndStop(e.message ?: "Failed to open output file.")
             return
         }
 
-        val rb = allocateRingBuffer()
-        if (rb == null) {
+        val port = driver.ports[0]
+        try {
+            port.open(connection)
+            port.setParameters(baudRate, dataBits, stopBits, parity)
+            try {
+                port.dtr = true
+            } catch (_: Exception) {
+            }
+            try {
+                port.rts = true
+            } catch (_: Exception) {
+            }
+        } catch (e: Exception) {
             try {
                 fos.close()
             } catch (_: IOException) {
             }
-            try {
-                activePfd?.close()
-            } catch (_: IOException) {
-            }
-            activePfd = null
-            activeMediaStoreUri?.let {
-                try {
-                    contentResolver.delete(it, null, null)
-                } catch (_: Exception) {
-                }
-                activeMediaStoreUri = null
-            }
+            cleanupFailedFileOpen()
             safeClosePort(port)
-            failAndStop("Out of memory allocating capture ring buffer.")
+            failAndStop(e.message ?: "Failed to open serial port.")
             return
         }
 
@@ -338,17 +322,22 @@ class CaptureService : Service() {
         }
         writerThreadRef = writerThread
 
-        // 2. High-Priority USB Reader Thread: tight loop with single pre-allocated scratch buffer.
+        // 2. High-Priority USB Reader Thread: uses timeout = 0 (UsbRequest path in
+        //    usb-serial-for-android) to avoid bulkTransfer short-timeout data loss, with
+        //    a single reused endpoint-aligned scratch buffer <= 16 KiB.
+        val readBufferSize = computeReadBufferSize(port, baudRate)
         val readerThread = Thread({
             // URGENT_AUDIO gives deterministic scheduling priority without requiring root.
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             } catch (_: Throwable) {
             }
-            val scratch = ByteArray(READ_SCRATCH_BYTES)
+            val scratch = ByteArray(readBufferSize)
 
             try {
                 while (running.get()) {
+                    // timeout = 0 switches CommonUsbSerialPort.read() to UsbRequest/requestWait(),
+                    // eliminating the Android bulkTransfer() timeout packet-loss bug.
                     val count = port.read(scratch, READ_TIMEOUT_MS)
                     if (count > 0) {
                         rb.write(scratch, 0, count)
@@ -373,7 +362,7 @@ class CaptureService : Service() {
                 activePort = null
                 // Wait for writer thread to flush remaining ring buffer bytes cleanly.
                 try {
-                    writerThread.join(5000L)
+                    writerThread.join(10000L)
                 } catch (_: InterruptedException) {
                 }
                 mainHandler.post {
@@ -427,13 +416,40 @@ class CaptureService : Service() {
         return null
     }
 
-    private fun openWritableDescriptor(uri: Uri): ParcelFileDescriptor? {
+    private fun computeReadBufferSize(port: UsbSerialPort, baudRate: Int): Int {
+        val maxPkt = try {
+            port.readEndpoint?.maxPacketSize?.takeIf { it > 0 } ?: 64
+        } catch (_: Exception) {
+            64
+        }
+        val multiplier = if (baudRate >= 460800) 16 else 1
+        val aligned = maxPkt * multiplier
+        return minOf(MAX_USB_READ_BYTES, aligned)
+    }
+
+    private fun cleanupFailedFileOpen() {
+        activeMediaStoreUri?.let {
+            try {
+                contentResolver.delete(it, null, null)
+            } catch (_: Exception) {
+            }
+            activeMediaStoreUri = null
+        }
+        try {
+            activePfd?.close()
+        } catch (_: IOException) {
+        }
+        activePfd = null
+    }
+
+    private fun openWritableDescriptor(uri: Uri, preferredMode: String): ParcelFileDescriptor? {
+        val fallbackMode = if (preferredMode == "w") "wt" else "w"
         return try {
-            contentResolver.openFileDescriptor(uri, "wt")
-                ?: contentResolver.openFileDescriptor(uri, "w")
+            contentResolver.openFileDescriptor(uri, preferredMode)
+                ?: contentResolver.openFileDescriptor(uri, fallbackMode)
         } catch (_: Exception) {
             try {
-                contentResolver.openFileDescriptor(uri, "w")
+                contentResolver.openFileDescriptor(uri, fallbackMode)
             } catch (_: Exception) {
                 null
             }
@@ -456,6 +472,8 @@ class CaptureService : Service() {
             stopSelf()
             return
         }
+        // Closing the port immediately unblocks port.read(scratch, 0) / requestWait().
+        safeClosePort(activePort)
         writerThreadRef?.let { LockSupport.unpark(it) }
     }
 
@@ -636,8 +654,11 @@ class CaptureService : Service() {
 
         private const val CHANNEL_ID = "bytedump_capture"
         private const val NOTIFICATION_ID = 42
-        private const val READ_SCRATCH_BYTES = 64 * 1024
-        private const val READ_TIMEOUT_MS = 100
+        // Cap USB read request size to Android usbdevfs 16 KiB limit.
+        private const val MAX_USB_READ_BYTES = 16 * 1024
+        // 0 = infinite wait using UsbRequest/requestWait() in usb-serial-for-android
+        // to prevent bulkTransfer() short-timeout packet loss.
+        private const val READ_TIMEOUT_MS = 0
 
         @Volatile
         var latestSnapshot: CaptureSnapshot = CaptureSnapshot()

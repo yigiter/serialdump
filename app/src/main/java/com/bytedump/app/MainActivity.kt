@@ -280,6 +280,8 @@ class MainActivity : AppCompatActivity() {
             } else {
                 startService(intent)
             }
+            // Use a chosen file once, so the next capture cannot overwrite it.
+            selectedUri = null
         } catch (e: Exception) {
             stateText.text = e.message ?: "Failed to start capture service"
         }

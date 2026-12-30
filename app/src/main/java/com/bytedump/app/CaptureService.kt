@@ -34,6 +34,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 
 /**
@@ -54,6 +55,8 @@ class CaptureService : Service() {
 
     private val running = AtomicBoolean(false)
     private val bytesWritten = AtomicLong(0L)
+    // True from capture start until the file is closed, including the final flush.
+    private val sessionActive = AtomicBoolean(false)
     @Volatile
     private var ringBuffer: ByteRingBuffer? = null
 
@@ -118,7 +121,7 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                if (running.get()) return START_NOT_STICKY
+                if (sessionActive.get()) return START_NOT_STICKY
                 val baudRate = intent.getIntExtra(EXTRA_BAUD_RATE, 115200)
                 val dataBits = intent.getIntExtra(EXTRA_DATA_BITS, UsbSerialPort.DATABITS_8)
                 val stopBits = intent.getIntExtra(EXTRA_STOP_BITS, UsbSerialPort.STOPBITS_1)
@@ -202,7 +205,6 @@ class CaptureService : Service() {
                             MediaStore.Downloads.RELATIVE_PATH,
                             "${Environment.DIRECTORY_DOWNLOADS}/ByteDump"
                         )
-                        put(MediaStore.Downloads.IS_PENDING, 1)
                     }
                     val mediaUri = contentResolver.insert(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -245,6 +247,8 @@ class CaptureService : Service() {
         try {
             port.open(connection)
             port.setParameters(baudRate, dataBits, stopBits, parity)
+            // Keep several USB read requests pending to avoid gaps between reads.
+            port.setReadQueue(READ_QUEUE_BUFFERS, computeReadBufferSize(port, baudRate))
             try {
                 port.dtr = true
             } catch (_: Exception) {
@@ -269,7 +273,12 @@ class CaptureService : Service() {
         rb.reset()
         bytesWritten.set(0L)
         running.set(true)
+        sessionActive.set(true)
         acquireWakeLock()
+
+        // Set only after the reader has delivered its last byte to the ring buffer.
+        val readerDone = AtomicBoolean(false)
+        val failure = AtomicReference<String?>(null)
 
         // 1. Dedicated Disk Writer Thread: drains ring buffer directly into FileOutputStream.
         val writerThread = Thread({
@@ -278,11 +287,11 @@ class CaptureService : Service() {
             } catch (_: Throwable) {
             }
             try {
-                while (running.get() || rb.usedBytes() > 0) {
+                while (!readerDone.get() || rb.usedBytes() > 0) {
                     val flushed = rb.drainTo(fos)
                     if (flushed > 0) {
                         bytesWritten.addAndGet(flushed.toLong())
-                    } else if (running.get()) {
+                    } else {
                         // Brief park avoids busy-spinning while keeping wake latency low.
                         LockSupport.parkNanos(1_000_000L) // 1 ms
                     }
@@ -294,27 +303,21 @@ class CaptureService : Service() {
                     // Some virtual SAF descriptors do not support fsync
                 }
             } catch (e: Exception) {
-                if (running.getAndSet(false)) {
-                    emitSnapshot(
-                        state = CaptureState.ERROR,
-                        bytesWritten = bytesWritten.get(),
-                        droppedBytes = rb.droppedBytes(),
-                        bufferedBytes = rb.usedBytes(),
-                        fileLabel = outputFileLabel,
-                        error = e.message ?: "Disk write failure"
-                    )
-                }
+                failure.compareAndSet(null, e.message ?: "Disk write failure")
+                running.set(false)
+                safeClosePort(port) // unblocks the reader
             } finally {
                 try {
                     fos.close()
-                } catch (_: IOException) {
+                } catch (e: IOException) {
+                    failure.compareAndSet(null, e.message ?: "Failed to close output file")
                 }
                 try {
                     activePfd?.close()
                 } catch (_: IOException) {
                 }
                 activePfd = null
-                publishMediaStoreEntry()
+                activeMediaStoreUri = null
             }
         }, "ByteDump-DiskWriter").apply {
             isDaemon = false
@@ -346,37 +349,32 @@ class CaptureService : Service() {
                 }
             } catch (e: Exception) {
                 if (running.get()) {
-                    emitSnapshot(
-                        state = CaptureState.ERROR,
-                        bytesWritten = bytesWritten.get(),
-                        droppedBytes = rb.droppedBytes(),
-                        bufferedBytes = rb.usedBytes(),
-                        fileLabel = outputFileLabel,
-                        error = e.message ?: "USB read error"
-                    )
+                    failure.compareAndSet(null, e.message ?: "USB read error")
                 }
             } finally {
+                readerDone.set(true)
                 running.set(false)
                 LockSupport.unpark(writerThread)
                 safeClosePort(port)
                 activePort = null
                 // Wait for writer thread to flush remaining ring buffer bytes cleanly.
                 try {
-                    writerThread.join(10000L)
+                    writerThread.join()
                 } catch (_: InterruptedException) {
                 }
                 mainHandler.post {
                     mainHandler.removeCallbacks(statusReporter)
                     releaseWakeLock()
                     emitSnapshot(
-                        state = CaptureState.SAVED,
+                        state = if (failure.get() == null) CaptureState.SAVED else CaptureState.ERROR,
                         bytesWritten = bytesWritten.get(),
                         droppedBytes = rb.droppedBytes(),
                         bufferedBytes = 0,
                         fileLabel = outputFileLabel,
-                        error = null
+                        error = failure.get()
                     )
                     ringBuffer = null
+                    sessionActive.set(false)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -458,6 +456,8 @@ class CaptureService : Service() {
 
     private fun stopCaptureAndFinish(reason: String?) {
         if (!running.getAndSet(false)) {
+            // Still flushing: the reader thread stops the service when the file is closed.
+            if (sessionActive.get()) return
             if (reason != null) {
                 emitSnapshot(
                     state = CaptureState.IDLE,
@@ -505,7 +505,7 @@ class CaptureService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ByteDump::CaptureWakeLock").apply {
             setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
+            acquire() // released when the capture ends
         }
     }
 
@@ -601,20 +601,6 @@ class CaptureService : Service() {
         listener?.invoke(latestSnapshot)
     }
 
-    private fun publishMediaStoreEntry() {
-        val uri = activeMediaStoreUri ?: return
-        activeMediaStoreUri = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val publish = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                contentResolver.update(uri, publish, null, null)
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     override fun onDestroy() {
         running.set(false)
         writerThreadRef?.let { LockSupport.unpark(it) }
@@ -656,6 +642,7 @@ class CaptureService : Service() {
         private const val NOTIFICATION_ID = 42
         // Cap USB read request size to Android usbdevfs 16 KiB limit.
         private const val MAX_USB_READ_BYTES = 16 * 1024
+        private const val READ_QUEUE_BUFFERS = 4
         // 0 = infinite wait using UsbRequest/requestWait() in usb-serial-for-android
         // to prevent bulkTransfer() short-timeout packet loss.
         private const val READ_TIMEOUT_MS = 0
